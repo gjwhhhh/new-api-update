@@ -54,6 +54,7 @@ func TestBestMatchScansFullRequestAndPreservesNormalization(t *testing.T) {
 	template := "Operator instructions: review the assigned records, preserve the original timestamps, compare each result with the reference dataset, and report any missing entries."
 	for _, n := range []int{1, DefaultNGram, 8} {
 		templates := Compile([]string{template}, n)
+		matcher := NewMatcher(templates, 0.8, n)
 		for _, request := range []string{
 			template,
 			strings.Repeat("ordinary context ", 20000) + template,
@@ -62,7 +63,7 @@ func TestBestMatchScansFullRequestAndPreservesNormalization(t *testing.T) {
 			strings.Replace(template, "original timestamps", "original recorded timestamps", 1),
 		} {
 			wantScore := ContainmentScore(templates[0].Grams, ngrams(Normalize(request), n))
-			match, ok := BestMatch(request, templates, 0.8, n)
+			match, ok := matcher.BestMatch(request)
 			assert.Equal(t, wantScore >= 0.8, ok)
 			if ok {
 				assert.Equal(t, wantScore, match.Score)

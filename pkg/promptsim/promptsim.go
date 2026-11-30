@@ -36,9 +36,10 @@ type Template struct {
 
 // Match is the best containment hit against a request.
 type Match struct {
-	Name  string
-	Score float64
-	Text  string
+	Name          string
+	Score         float64
+	Text          string
+	TemplateIndex int
 }
 
 // Normalize folds case and compresses whitespace for stable n-grams.
@@ -190,25 +191,49 @@ func ContainmentScore(templateGrams, requestGrams map[string]struct{}) float64 {
 	return float64(hit) / float64(len(templateGrams))
 }
 
-// BestMatch returns the highest containment score at or above threshold.
-func BestMatch(request string, templates []Template, threshold float64, n int) (Match, bool) {
-	if len(templates) == 0 {
-		return Match{}, false
-	}
+// Matcher reuses the template index across independently scanned text fields.
+// Matching state is local to BestMatch; fields never share request n-grams.
+type Matcher struct {
+	templates  []Template
+	threshold  float64
+	n          int
+	candidates map[string]struct{}
+	minGrams   int
+}
+
+func NewMatcher(templates []Template, threshold float64, n int) *Matcher {
 	if n <= 0 {
 		n = DefaultNGram
 	}
 	if threshold <= 0 {
 		threshold = DefaultThreshold
 	}
-	// Scan every rune, retaining only n-grams that occur in a template. Memory
-	// depends on the configured templates rather than the request's length.
 	candidates := make(map[string]struct{})
+	minGrams := 0
 	for _, tmpl := range templates {
+		if size := len(tmpl.Grams); size > 0 && (minGrams == 0 || size < minGrams) {
+			minGrams = size
+		}
 		for gram := range tmpl.Grams {
 			candidates[gram] = struct{}{}
 		}
 	}
+	return &Matcher{templates: templates, threshold: threshold, n: n, candidates: candidates, minGrams: minGrams}
+}
+
+// BestMatch returns the highest containment score for one text field.
+func (m *Matcher) BestMatch(request string) (Match, bool) {
+	if len(m.candidates) == 0 || len(request) < m.n {
+		return Match{}, false
+	}
+	// Byte length is an upper bound on normalized rune count. Tiny field
+	// names cannot cover a long template, so avoid scanning/scoring them.
+	if float64(len(request)-m.n+1)/float64(m.minGrams) < m.threshold {
+		return Match{}, false
+	}
+	// Scan every rune, retaining only n-grams that occur in a template. Memory
+	// depends on the configured templates rather than the field's length.
+	n := m.n
 	reqGrams := make(map[string]struct{})
 	window := make([]rune, 0, n+1)
 	hasText, pendingSpace := false, false
@@ -224,7 +249,7 @@ func BestMatch(request string, templates []Template, threshold float64, n int) (
 		hasText, pendingSpace = true, false
 		for len(window) >= n {
 			gram := string(window[:n])
-			if _, ok := candidates[gram]; ok {
+			if _, ok := m.candidates[gram]; ok {
 				reqGrams[gram] = struct{}{}
 			}
 			copy(window, window[1:])
@@ -233,15 +258,23 @@ func BestMatch(request string, templates []Template, threshold float64, n int) (
 	}
 	best := Match{}
 	found := false
-	for _, tmpl := range templates {
+	for i, tmpl := range m.templates {
+		if len(tmpl.Grams) == 0 || float64(len(reqGrams))/float64(len(tmpl.Grams)) < m.threshold {
+			continue
+		}
 		score := ContainmentScore(tmpl.Grams, reqGrams)
-		if score < threshold {
+		if score < m.threshold {
 			continue
 		}
 		if !found || score > best.Score {
-			best = Match{Name: tmpl.Name, Score: score, Text: tmpl.Text}
+			best = Match{Name: tmpl.Name, Score: score, Text: tmpl.Text, TemplateIndex: i}
 			found = true
 		}
 	}
 	return best, found
+}
+
+// BestMatch returns the highest containment score at or above threshold.
+func BestMatch(request string, templates []Template, threshold float64, n int) (Match, bool) {
+	return NewMatcher(templates, threshold, n).BestMatch(request)
 }

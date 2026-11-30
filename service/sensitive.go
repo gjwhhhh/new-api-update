@@ -11,7 +11,6 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
-	"github.com/QuantumNous/new-api/pkg/promptsim"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
@@ -36,6 +35,8 @@ type RelaySensitiveMatch struct {
 	TemplateID       string  `json:"template_id,omitempty"`
 	Source           string  `json:"source"`
 	Content          string  `json:"content,omitempty"`
+	Path             string  `json:"path,omitempty"`
+	Role             string  `json:"role,omitempty"`
 	Score            float64 `json:"score,omitempty"`
 	Truncated        bool    `json:"truncated,omitempty"`
 	ContentTruncated bool    `json:"content_truncated,omitempty"`
@@ -73,19 +74,17 @@ func CheckRelayPromptSensitive(c *gin.Context, request dto.Request, text string,
 		}
 	}
 	if policy.SimilarityEnabled && len(policy.SimilarityTemplates) > 0 {
-		hit, ok := promptsim.BestMatch(text, policy.SimilarityTemplates, policy.SimilarityThreshold, promptsim.DefaultNGram)
+		hit, part, ok := matchPromptSimilarity(request, policy.SimilarityTemplates, policy.SimilarityThreshold)
 		if ok {
 			digest := sha256.Sum256([]byte(hit.Text))
 			match := RelaySensitiveMatch{
 				Rule:       "local_prompt_template_similarity",
 				TemplateID: fmt.Sprintf("%x", digest[:8]),
-				Source:     "unknown",
+				Source:     part.source,
+				Content:    part.text,
+				Path:       part.path,
+				Role:       part.role,
 				Score:      hit.Score,
-			}
-			// An aggregate similarity score does not identify a request span.
-			// Only attribute a literal, whole-template match within the scanned text.
-			if responses, ok := request.(*dto.OpenAIResponsesRequest); ok && strings.Contains(strings.ToLower(text), strings.ToLower(hit.Text)) {
-				match.Source, match.Content = responsesSensitiveMatch(responses, text, hit.Text)
 			}
 			return finishLocalPromptReject(c, match, policy, channelID)
 		}

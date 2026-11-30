@@ -363,6 +363,7 @@ func SetApiRouter(router *gin.Engine) {
 
 		cyberRoute := apiRouter.Group("/cyber", middleware.DisableCache())
 		cyberRoute.GET("/policy", middleware.AdminAuth(), controller.GetCyberPolicy)
+		cyberRoute.GET("/whitelist/users", middleware.AdminAuth(), middleware.CyberWhitelistUsersRateLimit(), controller.GetCyberWhitelistUsers)
 		cyberRoute.GET("/events", middleware.AdminAuth(), middleware.SearchRateLimit(), controller.GetCyberEvents)
 		cyberRoute.GET("/bans", middleware.AdminAuth(), middleware.SearchRateLimit(), controller.GetCyberBans)
 		cyberRoute.PUT("/policy", middleware.RootAuth(), middleware.CriticalRateLimit(), controller.SaveCyberPolicy)

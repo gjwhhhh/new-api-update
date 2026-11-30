@@ -30,7 +30,7 @@ import { afterEach, expect, it, vi } from 'vitest'
 
 import { api } from '@/lib/api'
 
-import { fetchCyber, type CyberPolicy } from '../api'
+import { fetchCyber, getCyberWhitelistUsers, type CyberPolicy } from '../api'
 import { CyberBans } from '../CyberBans'
 import { CyberEvents } from '../CyberEvents'
 import { CyberPolicySettings } from '../CyberPolicySettings'
@@ -118,6 +118,149 @@ it('shows the live policy without editable controls to administrators without wr
     })
   ).toHaveAttribute('aria-disabled', 'true')
   expect(screen.queryByRole('button', { name: 'Save' })).not.toBeInTheDocument()
+  expect(
+    screen.getByRole('combobox', { name: 'Cyber user whitelist' })
+  ).toBeDisabled()
+})
+
+it('searches users, preserves saved names and saves a user whitelist after confirmation', async () => {
+  const current = { ...policy, whitelist: { user_ids: [12] } }
+  const saved = { ...policy, whitelist: { user_ids: [12, 34] } }
+  vi.spyOn(api, 'get').mockImplementation(async (path, config) => {
+    if (path === '/api/cyber/policy') {
+      return { data: { success: true, data: current } }
+    }
+    const users = new URLSearchParams(config?.params).has('id')
+      ? [{ id: 12, username: 'alice' }]
+      : [{ id: 34, username: 'bob' }]
+    return { data: { success: true, data: users } }
+  })
+  const save = vi.spyOn(api, 'put').mockResolvedValue({
+    data: { success: true, data: saved },
+  })
+  const user = userEvent.setup()
+  renderPanel(<CyberPolicySettings userId={1} canWrite />)
+  expect(await screen.findByText('alice (#12)')).toBeVisible()
+  const input = screen.getByRole('combobox', { name: 'Cyber user whitelist' })
+  await user.click(input)
+  await user.type(input, 'bob')
+  await user.click(await screen.findByRole('option', { name: 'bob (#34)' }))
+  await user.tab()
+  expect(screen.getByText('alice (#12)')).toBeVisible()
+  expect(screen.getByText('bob (#34)')).toBeVisible()
+  await user.click(screen.getByRole('button', { name: 'Save' }))
+  const dialog = await screen.findByRole('alertdialog')
+  expect(save).not.toHaveBeenCalled()
+  await user.click(within(dialog).getByRole('button', { name: 'Save' }))
+  await waitFor(() =>
+    expect(save).toHaveBeenCalledWith(
+      '/api/cyber/policy',
+      expect.objectContaining({ whitelist: { user_ids: [12, 34] } })
+    )
+  )
+})
+
+it('shows a whitelist lookup failure and retries without changing the saved user IDs', async () => {
+  let fail = true
+  vi.spyOn(api, 'get').mockImplementation(async (path) => {
+    if (path === '/api/cyber/policy') {
+      return {
+        data: {
+          success: true,
+          data: { ...policy, whitelist: { user_ids: [12] } },
+        },
+      }
+    }
+    if (fail) {
+      return { data: { success: false, message: 'User lookup unavailable' } }
+    }
+    return { data: { success: true, data: [{ id: 12, username: 'alice' }] } }
+  })
+  const user = userEvent.setup()
+  renderPanel(<CyberPolicySettings userId={1} canWrite />)
+  expect(await screen.findByText('User lookup unavailable')).toBeVisible()
+  expect(screen.getByText('#12')).toBeVisible()
+  expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled()
+  fail = false
+  await user.click(screen.getByRole('button', { name: 'Retry' }))
+  expect(await screen.findByText('alice (#12)')).toBeVisible()
+  expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled()
+})
+
+it('reuses recent user search results when reopening the whitelist selector', async () => {
+  const get = vi.spyOn(api, 'get').mockImplementation(async (path) => ({
+    data: {
+      success: true,
+      data:
+        path === '/api/cyber/policy' ? policy : [{ id: 34, username: 'bob' }],
+    },
+  }))
+  const user = userEvent.setup()
+  renderPanel(<CyberPolicySettings userId={1} canWrite />)
+  const input = await screen.findByRole('combobox', {
+    name: 'Cyber user whitelist',
+  })
+  await user.click(input)
+  expect(await screen.findByRole('option', { name: 'bob (#34)' })).toBeVisible()
+  await user.tab()
+  await user.click(input)
+  expect(await screen.findByRole('option', { name: 'bob (#34)' })).toBeVisible()
+  expect(
+    get.mock.calls.filter(([path]) => path === '/api/cyber/whitelist/users')
+  ).toHaveLength(1)
+})
+
+it('keeps unavailable users visible and lets the operator remove them from the whitelist', async () => {
+  vi.spyOn(api, 'get').mockImplementation(async (path) => ({
+    data: {
+      success: true,
+      data:
+        path === '/api/cyber/policy'
+          ? { ...policy, whitelist: { user_ids: [12] } }
+          : [],
+    },
+  }))
+  const save = vi.spyOn(api, 'put').mockResolvedValue({
+    data: { success: true, data: { ...policy, whitelist: { user_ids: [] } } },
+  })
+  const user = userEvent.setup()
+  renderPanel(<CyberPolicySettings userId={1} canWrite />)
+  expect(await screen.findByTitle('Unavailable user')).toBeVisible()
+  await user.click(
+    screen.getByRole('combobox', { name: 'Cyber user whitelist' })
+  )
+  await user.keyboard('{Backspace}')
+  await user.tab()
+  await user.click(screen.getByRole('button', { name: 'Save' }))
+  const dialog = await screen.findByRole('alertdialog')
+  await user.click(within(dialog).getByRole('button', { name: 'Save' }))
+  await waitFor(() =>
+    expect(save).toHaveBeenCalledWith(
+      '/api/cyber/policy',
+      expect.objectContaining({ whitelist: { user_ids: [] } })
+    )
+  )
+})
+
+it('looks up large saved whitelists in bounded requests while preserving every user', async () => {
+  vi.spyOn(api, 'get').mockImplementation(async (_path, config) => ({
+    data: {
+      success: true,
+      data: new URLSearchParams(config?.params)
+        .getAll('id')
+        .map((value) => ({ id: Number(value), username: `user-${value}` })),
+    },
+  }))
+  const ids = Array.from(
+    { length: 1024 },
+    (_, index) => Number.MAX_SAFE_INTEGER - index
+  )
+  const users = await getCyberWhitelistUsers(ids, new AbortController().signal)
+  expect(users.map((user) => user.id)).toEqual(ids)
+  expect(vi.mocked(api.get).mock.calls.length).toBeLessThanOrEqual(6)
+  for (const [, config] of vi.mocked(api.get).mock.calls) {
+    expect(String(config?.params).length).toBeLessThan(4096)
+  }
 })
 
 it('allows continuing an empty scan window and distinguishes storage errors from zero bans', async () => {

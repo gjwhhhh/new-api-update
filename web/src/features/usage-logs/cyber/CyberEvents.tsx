@@ -74,6 +74,7 @@ export function CyberEvents(props: { userId: number }) {
     ),
   }
   const reasons: Record<string, string> = {
+    whitelist_user: t('User whitelist exemption'),
     guard_off: t('Guard disabled'),
     out_of_scope: t('Outside policy scope'),
     unsupported_request: t('Unsupported request'),

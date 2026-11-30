@@ -275,6 +275,7 @@ var accessTokenRouteRules = map[string]accessTokenRouteRule{
 	"GET /api/log/self":                         accessTokenScopeRule("usage:read"),
 	"GET /api/log/self/search":                  accessTokenScopeRule("usage:read"),
 	"GET /api/cyber/policy":                     accessTokenSessionRule,
+	"GET /api/cyber/whitelist/users":            accessTokenSessionRule,
 	"GET /api/cyber/events":                     accessTokenSessionRule,
 	"GET /api/cyber/bans":                       accessTokenSessionRule,
 	"PUT /api/cyber/policy":                     accessTokenSessionRule,

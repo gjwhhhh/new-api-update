@@ -29,6 +29,7 @@ import { ConfirmDialog } from '@/components/confirm-dialog'
 import { ErrorState } from '@/components/error-state'
 import { LoadingState } from '@/components/loading-state'
 import { Button } from '@/components/ui/button'
+import { Field, FieldDescription, FieldLabel } from '@/components/ui/field'
 import { Input } from '@/components/ui/input'
 import { NativeSelect, NativeSelectOption } from '@/components/ui/native-select'
 import { Switch } from '@/components/ui/switch'
@@ -39,6 +40,7 @@ import {
 } from '@/lib/server-error-message'
 
 import { fetchCyber, saveCyberPolicy, type CyberPolicy } from './api'
+import { CyberWhitelistSelect } from './CyberWhitelistSelect'
 
 const ids = z
   .string()
@@ -57,6 +59,9 @@ const ids = z
   )
 const schema = z
   .object({
+    whitelist: z.object({
+      user_ids: z.array(z.number().int().positive()).max(1024),
+    }),
     mode: z.enum(['off', 'shadow', 'enforce']),
     scope: z.enum(['all', 'token', 'channel']),
     token_ids: ids,
@@ -133,6 +138,7 @@ function PolicyForm(props: {
     resolver: zodResolver(schema),
     defaultValues: {
       ...props.policy,
+      whitelist: { user_ids: props.policy.whitelist?.user_ids ?? [] },
       blocked_action: props.policy.blocked_action ?? 'block',
       capture_full_payload: props.policy.capture_full_payload ?? true,
       fallback_channel_id: props.policy.fallback_channel_id ?? 0,
@@ -331,6 +337,43 @@ function PolicyForm(props: {
               )}
             </label>
           )}
+          <Field
+            className='sm:col-span-2'
+            data-invalid={!!errors.whitelist?.user_ids}
+            data-disabled={!props.canWrite || mutation.isPending}
+          >
+            <FieldLabel htmlFor='cyber-whitelist-users'>
+              {t('Cyber user whitelist')}
+            </FieldLabel>
+            <Controller
+              control={form.control}
+              name='whitelist.user_ids'
+              render={({ field }) => (
+                <CyberWhitelistSelect
+                  userId={props.userId}
+                  ids={field.value}
+                  onChange={field.onChange}
+                  disabled={!props.canWrite || mutation.isPending}
+                  invalid={!!errors.whitelist?.user_ids}
+                />
+              )}
+            />
+            <FieldDescription id='cyber-whitelist-description'>
+              {t(
+                'All tokens owned by these users skip Cyber session bans and fallback routing. Local content rules and upstream rejections still apply.'
+              )}
+            </FieldDescription>
+            <FieldDescription>
+              {t(
+                'Removing a user restores any unexpired or permanent bans. Existing fallback WebSocket connections must reconnect after a user is added.'
+              )}
+            </FieldDescription>
+            {errors.whitelist?.user_ids && (
+              <p role='alert' className='text-destructive text-xs'>
+                {t('Select at most 1024 users')}
+              </p>
+            )}
+          </Field>
           <label className='grid gap-1.5 text-sm'>
             {t('Ban duration (seconds)')}
             <Input

@@ -8,21 +8,27 @@ import (
 )
 
 const CyberPolicyOptionKey = "CyberSessionPolicy"
+const MaxCyberWhitelistUsers = 1024
 
 const maxCyberNotifyWebhookSecretLen = 256
 
 type CyberPolicy struct {
-	CaptureFullPayload  *bool  `json:"capture_full_payload"`
-	Mode                string `json:"mode"`
-	Scope               string `json:"scope"`
-	TokenIDs            []int  `json:"token_ids"`
-	ChannelIDs          []int  `json:"channel_ids"`
-	TTLSeconds          int    `json:"ttl_seconds"`
-	MatchMessage        bool   `json:"match_message"`
-	BlockedAction       string `json:"blocked_action"`
-	FallbackChannelID   int    `json:"fallback_channel_id"`
-	NotifyWebhookURL    string `json:"notify_webhook_url"`
-	NotifyWebhookSecret string `json:"notify_webhook_secret"`
+	Whitelist           CyberWhitelist `json:"whitelist"`
+	CaptureFullPayload  *bool          `json:"capture_full_payload"`
+	Mode                string         `json:"mode"`
+	Scope               string         `json:"scope"`
+	TokenIDs            []int          `json:"token_ids"`
+	ChannelIDs          []int          `json:"channel_ids"`
+	TTLSeconds          int            `json:"ttl_seconds"`
+	MatchMessage        bool           `json:"match_message"`
+	BlockedAction       string         `json:"blocked_action"`
+	FallbackChannelID   int            `json:"fallback_channel_id"`
+	NotifyWebhookURL    string         `json:"notify_webhook_url"`
+	NotifyWebhookSecret string         `json:"notify_webhook_secret"`
+}
+
+type CyberWhitelist struct {
+	UserIDs []int `json:"user_ids"`
 }
 
 // CyberPolicyAPI is the admin API view of CyberPolicy. The webhook secret is never returned.
@@ -40,6 +46,12 @@ func (p CyberPolicy) ForAPI() CyberPolicyAPI {
 
 // Normalize fills defaults for policies saved before newer options existed.
 func (p *CyberPolicy) Normalize() {
+	p.Whitelist.UserIDs = slices.Clone(p.Whitelist.UserIDs)
+	slices.Sort(p.Whitelist.UserIDs)
+	p.Whitelist.UserIDs = slices.Compact(p.Whitelist.UserIDs)
+	if p.Whitelist.UserIDs == nil {
+		p.Whitelist.UserIDs = []int{}
+	}
 	if p.CaptureFullPayload == nil {
 		enabled := true
 		p.CaptureFullPayload = &enabled
@@ -55,6 +67,9 @@ func (p *CyberPolicy) Normalize() {
 }
 
 func (p CyberPolicy) Validate() error {
+	if len(p.Whitelist.UserIDs) > MaxCyberWhitelistUsers || slices.ContainsFunc(p.Whitelist.UserIDs, func(id int) bool { return id < 1 }) {
+		return fmt.Errorf("Cyber whitelist user IDs must be positive and limited to %d", MaxCyberWhitelistUsers)
+	}
 	p.Normalize()
 	if p.BlockedAction != "block" && p.BlockedAction != "reroute" {
 		return fmt.Errorf("invalid Cyber blocked action")

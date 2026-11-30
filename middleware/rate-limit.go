@@ -268,3 +268,20 @@ func SearchRateLimit() func(c *gin.Context) {
 	}
 	return userRateLimitFactory(common.SearchRateLimitNum, common.SearchRateLimitDuration, "SR")
 }
+
+// CyberWhitelistUsersRateLimit keeps batched name lookups from consuming the
+// shared search budget. Both budgets follow the search rate-limit settings.
+func CyberWhitelistUsersRateLimit() func(c *gin.Context) {
+	if !common.SearchRateLimitEnable {
+		return defNext
+	}
+	search := SearchRateLimit()
+	lookup := userRateLimitFactory(common.SearchRateLimitNum, common.SearchRateLimitDuration, "SR:cyber_whitelist_lookup")
+	return func(c *gin.Context) {
+		if len(c.QueryArray("id")) > 0 {
+			lookup(c)
+			return
+		}
+		search(c)
+	}
+}

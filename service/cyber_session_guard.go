@@ -74,7 +74,7 @@ func CurrentCyberPolicy() CyberPolicy {
 }
 
 var cyberSessionCounters struct {
-	checked, ineligible, armed, wouldBlock, blocked, readError, writeError atomic.Uint64
+	checked, ineligible, armed, wouldBlock, blocked, readError, writeError, whitelisted atomic.Uint64
 }
 
 func InitCyberSessionGuard() {
@@ -135,6 +135,7 @@ func CyberSessionGuardMetrics() map[string]any {
 		"mode": p.Mode, "scope": p.Scope, "ttl_seconds": p.TTLSeconds, "fallback": CyberFallbackMetrics(),
 		"permanent":         p.Mode == cyberSessionEnforce && p.TTLSeconds == 0,
 		"configured_tokens": len(p.TokenIDs), "redis_ready": common.RedisEnabled && common.RDB != nil,
+		"whitelist_users": len(p.Whitelist.UserIDs), "whitelisted": cyberSessionCounters.whitelisted.Load(),
 		"checked": cyberSessionCounters.checked.Load(), "ineligible": cyberSessionCounters.ineligible.Load(),
 		"armed": cyberSessionCounters.armed.Load(), "would_block": cyberSessionCounters.wouldBlock.Load(), "blocked": cyberSessionCounters.blocked.Load(),
 		"read_error": cyberSessionCounters.readError.Load(), "write_error": cyberSessionCounters.writeError.Load(),
@@ -145,6 +146,8 @@ func CyberSessionGuardMetrics() map[string]any {
 // For Responses WS the same middleware receives one normalized response.create.
 func CyberSessionGuard(c *gin.Context) {
 	settings := CurrentCyberPolicy()
+	userID, tokenID := c.GetInt("id"), c.GetInt("token_id")
+	whitelisted := userID > 0 && tokenID > 0 && slices.Contains(settings.Whitelist.UserIDs, userID)
 	binding, _ := c.Request.Context().Value(cyberFallbackContextKey{}).(*CyberFallbackBinding)
 	bindingOutOfScope := false
 	if binding != nil && settings.Scope == "channel" {
@@ -155,7 +158,7 @@ func CyberSessionGuard(c *gin.Context) {
 		}
 		bindingOutOfScope = !slices.Contains(settings.ChannelIDs, originalChannel)
 	}
-	if binding != nil && (settings.Mode != cyberSessionEnforce || settings.BlockedAction != "reroute" || settings.FallbackChannelID != binding.channelID || c.GetInt("token_id") != binding.session.tokenID || (settings.Scope == "token" && !slices.Contains(settings.TokenIDs, binding.session.tokenID)) || bindingOutOfScope) {
+	if binding != nil && (whitelisted || settings.Mode != cyberSessionEnforce || settings.BlockedAction != "reroute" || settings.FallbackChannelID != binding.channelID || tokenID != binding.session.tokenID || (settings.Scope == "token" && !slices.Contains(settings.TokenIDs, binding.session.tokenID)) || bindingOutOfScope) {
 		apiErr := cyberFallbackError(c, "reconnect_required", http.StatusConflict)
 		SetRelayFinalError(c, apiErr)
 		c.AbortWithStatusJSON(apiErr.StatusCode, gin.H{"error": apiErr.ToOpenAIError()})
@@ -163,7 +166,13 @@ func CyberSessionGuard(c *gin.Context) {
 	}
 	c.Set(cyberMessagePolicyKey, settings.MatchMessage)
 	c.Request = c.Request.WithContext(context.WithValue(c.Request.Context(), cyberUpstreamContextKey{}, c))
-	tokenID := c.GetInt("token_id")
+	if whitelisted {
+		// Record the decision separately from skip reasons set by local content
+		// rejection. Do not install a session or an arming callback on this request.
+		c.Set(cyberSessionLogKey, gin.H{"mode": settings.Mode, "action": "skipped", "reason": "whitelist_user"})
+		cyberSessionCounters.whitelisted.Add(1)
+		return
+	}
 	if settings.Mode == "off" {
 		c.Set(cyberSessionSkipKey, "guard_off")
 		return

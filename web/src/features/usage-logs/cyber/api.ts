@@ -21,6 +21,7 @@ import { api } from '@/lib/api'
 import { requireServerSuccess } from '@/lib/server-error-message'
 
 export type CyberPolicy = {
+  whitelist?: { user_ids: number[] | null }
   mode: 'off' | 'shadow' | 'enforce'
   scope: 'all' | 'token' | 'channel'
   token_ids: number[] | null
@@ -33,6 +34,38 @@ export type CyberPolicy = {
   notify_webhook_url?: string
   notify_webhook_secret?: string
   notify_webhook_secret_configured?: boolean
+}
+
+export type CyberWhitelistUser = { id: number; username: string }
+
+export async function getCyberWhitelistUsers(
+  lookup: string | number[],
+  signal: AbortSignal
+): Promise<CyberWhitelistUser[]> {
+  // Keep batch lookup URLs below proxy request-line limits for large lists.
+  if (Array.isArray(lookup) && lookup.length > 200) {
+    const batches: Promise<CyberWhitelistUser[]>[] = []
+    for (let index = 0; index < lookup.length; index += 200) {
+      batches.push(
+        getCyberWhitelistUsers(lookup.slice(index, index + 200), signal)
+      )
+    }
+    return (await Promise.all(batches)).flat()
+  }
+  if (Array.isArray(lookup) && lookup.length === 0) return []
+  const params = new URLSearchParams()
+  if (typeof lookup === 'string') {
+    if (lookup) params.set('q', lookup)
+  } else {
+    for (const id of lookup) params.append('id', String(id))
+  }
+  const response = await api.get<ApiResponse<CyberWhitelistUser[]>>(
+    '/api/cyber/whitelist/users',
+    { params, signal, disableDuplicate: true }
+  )
+  const users = requireServerSuccess(response.data).data
+  if (!users) throw new Error('Missing Cyber whitelist users')
+  return users
 }
 
 export type CyberFallbackRoute = {

@@ -13,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -23,7 +24,6 @@ import (
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
-	"github.com/tidwall/gjson"
 )
 
 const (
@@ -32,7 +32,6 @@ const (
 	CyberSessionBlockedCode = "cyber_session_blocked"
 	cyberSessionLogKey      = "cyber_session_guard_log"
 	cyberSessionArmKey      = "cyber_session_guard_arm"
-	cyberSessionCacheLimit  = 8 << 20
 	cyberSessionRedisBudget = 250 * time.Millisecond
 	// go-redis returns the raw sentinel for Redis PTTL when the key has no expiry.
 	cyberSessionNoExpiry = -1 * time.Nanosecond
@@ -196,15 +195,10 @@ func CyberSessionGuard(c *gin.Context) {
 		cyberSessionCounters.readError.Add(1)
 		return
 	}
-	if binding != nil && (!common.RedisEnabled || common.RDB == nil || c.Request.ContentLength > cyberSessionCacheLimit) {
+	if binding != nil && (!common.RedisEnabled || common.RDB == nil) {
 		apiErr := cyberFallbackError(c, "state_unavailable", http.StatusServiceUnavailable)
 		SetRelayFinalError(c, apiErr)
 		c.AbortWithStatusJSON(apiErr.StatusCode, gin.H{"error": apiErr.ToOpenAIError()})
-		return
-	}
-	if c.Request.ContentLength > cyberSessionCacheLimit {
-		c.Set(cyberSessionSkipKey, "request_too_large")
-		cyberSessionCounters.ineligible.Add(1)
 		return
 	}
 	storage, err := common.GetBodyStorage(c)
@@ -217,11 +211,18 @@ func CyberSessionGuard(c *gin.Context) {
 		return
 	}
 	c.Request.Body = io.NopCloser(storage)
-	digest := cyberSessionFingerprint(storage)
+	digest, skipReason := cyberSessionFingerprint(storage)
+	if skipReason == "duplicate_session" {
+		apiErr := types.WithOpenAIError(types.OpenAIError{
+			Type: "invalid_request_error", Code: "invalid_request",
+			Message: "prompt_cache_key must appear only once",
+		}, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
+		SetRelayFinalError(c, apiErr)
+		c.AbortWithStatusJSON(apiErr.StatusCode, gin.H{"error": apiErr.ToOpenAIError()})
+		return
+	}
 	if binding != nil {
-		body, readErr := storage.Bytes()
-		invalidSession := readErr != nil || digest == "" && gjson.GetBytes(body, "prompt_cache_key").Exists()
-		if invalidSession || digest != "" && digest != binding.session.digest {
+		if skipReason != "" && skipReason != "missing_session" || digest != "" && digest != binding.session.digest {
 			apiErr := cyberFallbackError(c, "reconnect_required", http.StatusConflict)
 			SetRelayFinalError(c, apiErr)
 			c.AbortWithStatusJSON(apiErr.StatusCode, gin.H{"error": apiErr.ToOpenAIError()})
@@ -230,7 +231,7 @@ func CyberSessionGuard(c *gin.Context) {
 		digest = binding.session.digest
 	}
 	if digest == "" {
-		c.Set(cyberSessionSkipKey, "missing_session")
+		c.Set(cyberSessionSkipKey, skipReason)
 		cyberSessionCounters.ineligible.Add(1)
 		return
 	}
@@ -476,24 +477,54 @@ func notifyArmedCyberSessionBan(p cyberBanNotifyPayload) {
 	}()
 }
 
-func cyberSessionFingerprint(storage common.BodyStorage) string {
-	if storage.Size() > cyberSessionCacheLimit {
-		return ""
-	}
+func cyberSessionFingerprint(storage common.BodyStorage) (string, string) {
 	reader, err := storage.NewReader()
 	if err != nil {
-		return ""
+		return "", "request_body_unavailable"
 	}
 	defer reader.Close()
-	var request struct {
-		Key string `json:"prompt_cache_key"`
+	stream := common.NewJSONStream(reader)
+	key, reason := "", "missing_session"
+	var seen, duplicate bool
+	err = stream.Object(func(field string) error {
+		if !strings.EqualFold(field, "prompt_cache_key") {
+			return stream.Skip()
+		}
+		if seen {
+			duplicate = true
+			return stream.Skip()
+		}
+		seen = true
+		reason = "invalid_session"
+		kind, err := stream.Kind()
+		if err != nil {
+			return err
+		}
+		if kind != '"' {
+			return stream.Skip()
+		}
+		value, truncated, err := stream.String(256)
+		if err != nil {
+			return err
+		}
+		// Cache keys are opaque. Preserve their bytes and the existing UUID hash;
+		// reject invalid values instead of normalizing or silently truncating them.
+		if !truncated && strings.TrimSpace(value) != "" && !strings.ContainsFunc(value, unicode.IsControl) {
+			key, reason = value, ""
+		}
+		return nil
+	})
+	// Match DecodeJson's first-value semantics used by the relay's disk reader.
+	// Rejecting trailing data here alone would let an otherwise accepted request
+	// skip the guard while the relay still forwards the first object upstream.
+	if duplicate {
+		return "", "duplicate_session"
 	}
-	if common.DecodeJson(reader, &request) != nil || len(request.Key) != 36 {
-		return ""
+	if err != nil {
+		return "", "request_parse_failed"
 	}
-	id, err := uuid.Parse(request.Key)
-	if err != nil || (id.Version() != 4 && id.Version() != 7) || id.Variant() != uuid.RFC4122 || id.String() != request.Key {
-		return ""
+	if reason != "" {
+		return "", reason
 	}
-	return fmt.Sprintf("%x", sha256.Sum256([]byte(request.Key)))
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(key))), ""
 }

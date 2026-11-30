@@ -19,6 +19,7 @@ import (
 
 const KeyRequestBody = "key_request_body"
 const KeyBodyStorage = "key_body_storage"
+const requestBodyErrorKey = "request_body_storage_error"
 
 var ErrRequestBodyTooLarge = errors.New("request body too large")
 
@@ -56,6 +57,9 @@ func GetRequestBody(c *gin.Context) (io.Seeker, error) {
 			return bs, nil
 		}
 	}
+	if previous, exists := c.Get(requestBodyErrorKey); exists {
+		return nil, previous.(error)
+	}
 
 	maxMB := constant.MaxRequestBodyMB
 	if maxMB <= 0 {
@@ -71,8 +75,11 @@ func GetRequestBody(c *gin.Context) (io.Seeker, error) {
 
 	if err != nil {
 		if IsRequestBodyTooLargeError(err) {
-			return nil, errors.Wrap(ErrRequestBodyTooLarge, fmt.Sprintf("request body exceeds %d MB", maxMB))
+			err = errors.Wrap(ErrRequestBodyTooLarge, fmt.Sprintf("request body exceeds %d MB", maxMB))
 		}
+		// Auditing and relay guards may both request storage. A failed read has
+		// already consumed/closed the stream; never retry it as a smaller body.
+		c.Set(requestBodyErrorKey, err)
 		return nil, err
 	}
 

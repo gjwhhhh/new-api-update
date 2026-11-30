@@ -79,6 +79,11 @@ it('saves all-token permanent enforcement only after the operator confirms', asy
   })
   const user = userEvent.setup()
   renderPanel(<CyberPolicySettings userId={1} canWrite />)
+  expect(
+    await screen.findByText(
+      /retain conversation text and visible responses, excluding attachments/
+    )
+  ).toBeVisible()
   await user.selectOptions(
     await screen.findByRole('combobox', { name: 'Mode' }),
     'enforce'
@@ -87,9 +92,10 @@ it('saves all-token permanent enforcement only after the operator confirms', asy
     screen.getByRole('combobox', { name: 'Scope' }),
     'all'
   )
-  const ttl = screen.getByRole('spinbutton', { name: /Ban duration/ })
-  await user.clear(ttl)
-  await user.type(ttl, '0')
+  await user.selectOptions(
+    screen.getByRole('combobox', { name: 'Ban duration' }),
+    '0'
+  )
   await user.click(screen.getByRole('switch', { name: /Match cyber_policy/ }))
   await user.click(screen.getByRole('button', { name: 'Save' }))
   const dialog = await screen.findByRole('alertdialog')
@@ -103,6 +109,54 @@ it('saves all-token permanent enforcement only after the operator confirms', asy
       ttl_seconds: 0,
       match_message: true,
     })
+  )
+})
+
+it('switches permanent enforcement to a ten-minute ban after confirmation', async () => {
+  const current = { ...policy, mode: 'enforce', scope: 'all', ttl_seconds: 0 }
+  vi.spyOn(api, 'get').mockResolvedValue({
+    data: { success: true, data: current },
+  })
+  const save = vi.spyOn(api, 'put').mockResolvedValue({
+    data: { success: true, data: { ...current, ttl_seconds: 600 } },
+  })
+  const user = userEvent.setup()
+  renderPanel(<CyberPolicySettings userId={1} canWrite />)
+  const duration = await screen.findByRole('combobox', { name: 'Ban duration' })
+  expect(duration).toHaveValue('0')
+  await user.selectOptions(duration, '600')
+  await user.click(screen.getByRole('button', { name: 'Save' }))
+  const dialog = await screen.findByRole('alertdialog')
+  expect(save).not.toHaveBeenCalled()
+  await user.click(within(dialog).getByRole('button', { name: 'Save' }))
+  expect(save).toHaveBeenCalledWith(
+    '/api/cyber/policy',
+    expect.objectContaining({ ttl_seconds: 600 })
+  )
+})
+
+it('preserves an existing custom duration and saves an edited duration', async () => {
+  const current = { ...policy, ttl_seconds: 900 }
+  vi.spyOn(api, 'get').mockResolvedValue({
+    data: { success: true, data: current },
+  })
+  const save = vi.spyOn(api, 'put').mockResolvedValue({
+    data: { success: true, data: { ...current, ttl_seconds: 120 } },
+  })
+  const user = userEvent.setup()
+  renderPanel(<CyberPolicySettings userId={1} canWrite />)
+  const duration = await screen.findByRole('combobox', { name: 'Ban duration' })
+  expect(duration).toHaveValue('custom')
+  const seconds = screen.getByRole('spinbutton', { name: /Ban duration/ })
+  expect(seconds).toHaveValue(900)
+  await user.clear(seconds)
+  await user.type(seconds, '120')
+  await user.click(screen.getByRole('button', { name: 'Save' }))
+  const dialog = await screen.findByRole('alertdialog')
+  await user.click(within(dialog).getByRole('button', { name: 'Save' }))
+  expect(save).toHaveBeenCalledWith(
+    '/api/cyber/policy',
+    expect.objectContaining({ ttl_seconds: 120 })
   )
 })
 

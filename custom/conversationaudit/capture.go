@@ -42,6 +42,7 @@ type requestCapture struct {
 	continuationParentResponseID string
 	requestBytes                 int
 	fullPayload                  bool
+	summaryOnly                  bool
 }
 
 func (capture requestCapture) hasPersistableRequest() bool {
@@ -100,13 +101,20 @@ func captureMiddleware(websocket bool) gin.HandlerFunc {
 		c.Set(auditConfigContextKey, cfg)
 		cyberPolicy := service.CurrentCyberPolicy()
 		captureCyber := cyberPolicy.CaptureFullPayload == nil || *cyberPolicy.CaptureFullPayload
+		websocketFailuresOnly := websocket && !cfg.CaptureWSSuccess
+		captureFullPayload := cfg.CaptureFullPayload && !websocket
+		parseStarted := time.Now()
+		request := captureRequest(c, protocol, cfg.MaxParseBytes, cfg.MaxContentBytes, captureFullPayload)
+		observeAuditPhase("request_parse", parseStarted, request.captureError != "")
+		captureCyberFull := captureCyber && !request.summaryOnly
+		captureFullPayload = captureFullPayload && !request.summaryOnly
 		var payload *cyberPayloadCapture
 		originalLength := c.Request.ContentLength
 		var originalReader io.ReadCloser
 		var originalPayload *cyberPayloadReader
 		var originalError error
 		terminalObserved := false
-		if captureCyber {
+		if captureCyberFull {
 			payload = &cyberPayloadCapture{version: cfg.ActiveKeyVersion, aad: "cyber-audit|" + c.GetString(common.RequestIdKey)}
 			defer payload.Close()
 			if websocket {
@@ -118,15 +126,9 @@ func captureMiddleware(websocket bool) gin.HandlerFunc {
 			}
 		}
 
-		websocketFailuresOnly := websocket && !cfg.CaptureWSSuccess
-		captureFullPayload := cfg.CaptureFullPayload && !websocket
-		parseStarted := time.Now()
-		request := captureRequest(c, protocol, cfg.MaxParseBytes, cfg.MaxContentBytes, captureFullPayload)
-		observeAuditPhase("request_parse", parseStarted, request.captureError != "")
-
 		// Hold an independent reader before adaptors can replace the body. Large
 		// requests stay lazy until the relay buffers them or a Cyber result occurs.
-		if captureCyber && !websocket {
+		if captureCyberFull && !websocket {
 			if storage, ok := common.PeekBodyStorage(c); ok {
 				originalReader, originalError = storage.NewReader()
 				if originalReader != nil {
@@ -142,6 +144,7 @@ func captureMiddleware(websocket bool) gin.HandlerFunc {
 		}
 
 		collector := newResponseCollector(protocol, cfg.MaxContentBytes, cfg.MaxParseBytes, captureFullPayload)
+		collector.captureErrorText = request.summaryOnly
 		if websocket {
 			collector.streaming = !websocketFailuresOnly
 			service.SetRelayAuditFrameObserver(c, func(frame []byte) {
@@ -168,7 +171,7 @@ func captureMiddleware(websocket bool) gin.HandlerFunc {
 		if c.Request.URL.Path == "/v1/responses/compact" && !(captureCyber && cyberRelated) {
 			return
 		}
-		if captureCyber && cyberRelated {
+		if captureCyberFull && cyberRelated {
 			c.Set(cyberFullPayloadContextKey, true)
 			request = requestCapture{fullPayload: true}
 			var raw []byte
@@ -254,7 +257,7 @@ func captureMiddleware(websocket bool) gin.HandlerFunc {
 		}
 		captureError := joinCaptureErrors(request.captureError, response.captureError)
 		_, localSensitiveMatch := service.RelayPromptSensitiveMatch(c)
-		if request.captureError == "no_new_user_text" && !request.isResponsesContinuation() {
+		if request.captureError == "no_new_user_text" && !request.isResponsesContinuation() && !request.summaryOnly {
 			if filled, truncated, fillError := captureLatestUserTextAnywhere(c, protocol, cfg.MaxParseBytes, cfg.MaxContentBytes); fillError == "" && filled != "" {
 				request.body = filled
 				request.truncated = truncated
@@ -264,7 +267,7 @@ func captureMiddleware(websocket bool) gin.HandlerFunc {
 		if (request.truncated || response.truncated) && status == "completed" {
 			status = "truncated"
 		}
-		if request.hasPersistableRequest() || (status == "failed" && (websocketFailuresOnly || !request.isResponsesContinuation() || localSensitiveMatch)) {
+		if request.hasPersistableRequest() || (status == "failed" && (request.summaryOnly && cyberRelated || websocketFailuresOnly || !request.isResponsesContinuation() || localSensitiveMatch)) {
 			if request.body == "" && response.body == "" && captureError == "" {
 				captureError = "no_visible_text"
 			}
@@ -385,7 +388,7 @@ func captureRequest(c *gin.Context, protocol conversationProtocol, maxParseBytes
 	capture.fullPayload = captureFullPayload
 
 	if !captureFullPayload {
-		if exceeded, requestBytes, known := auditParseLimitState(c, maxParseBytes); known && exceeded {
+		if exceeded, requestBytes, known := auditParseLimitState(c, maxParseBytes); known && exceeded && requestBytes <= fullPayloadRequestLimit {
 			capture.requestBytes = requestBytes
 			capture.captureError = captureErrorRequestParseLimitExceeded
 			return capture
@@ -403,6 +406,9 @@ func captureRequest(c *gin.Context, protocol conversationProtocol, maxParseBytes
 			c.Request.Body = io.NopCloser(storage)
 		}
 	}()
+	if storage.Size() > fullPayloadRequestLimit {
+		return captureLargeRequest(storage, protocol, maxContentBytes)
+	}
 
 	if !captureFullPayload && storage.Size() > int64(maxParseBytes) {
 		capture.captureError = captureErrorRequestParseLimitExceeded
@@ -897,6 +903,9 @@ type responseCollector struct {
 	textBytes          int
 	textTruncated      bool
 	errorCode          string
+	captureErrorText   bool
+	errorText          string
+	errorTextTruncated bool
 	captureError       string
 	providerResponseID string
 	finalized          bool
@@ -985,6 +994,17 @@ func (c *responseCollector) FinalizeCapture() responseCapture {
 	}
 
 	text := c.joinParts()
+	captureMode := "assistant_text"
+	if c.captureErrorText {
+		captureMode = "visible_response"
+		if c.errorText != "" {
+			if text != "" {
+				text += "\n\n"
+			}
+			text += c.errorText
+		}
+		c.textTruncated = c.textTruncated || c.errorTextTruncated
+	}
 	if text == "" {
 		return responseCapture{
 			truncated:          c.textTruncated,
@@ -996,7 +1016,7 @@ func (c *responseCollector) FinalizeCapture() responseCapture {
 	}
 	body, truncated, err := marshalCapturePayload(capturePayload{
 		SchemaVersion: 2,
-		CaptureMode:   "assistant_text",
+		CaptureMode:   captureMode,
 		AssistantText: text,
 	}, c.maxContent)
 	if err != nil {
@@ -1080,6 +1100,7 @@ func (c *responseCollector) consumeSSEPayload(payload []byte) {
 	if len(payload) == 0 || bytes.Equal(payload, []byte("[DONE]")) {
 		return
 	}
+	c.captureVisibleError(payload)
 	if c.protocol != protocolOpenAIResponses {
 		if code := extractSafeErrorCode(payload); code != "" {
 			c.errorCode = code
@@ -1158,6 +1179,7 @@ func (c *responseCollector) consumeNonStreaming(raw []byte) {
 	if len(bytes.TrimSpace(raw)) == 0 {
 		return
 	}
+	c.captureVisibleError(raw)
 	if c.protocol != protocolOpenAIResponses {
 		if code := extractSafeErrorCode(raw); code != "" {
 			c.errorCode = code
@@ -1212,6 +1234,40 @@ func (c *responseCollector) consumeNonStreaming(raw []byte) {
 	case protocolLegacyCompletion:
 		// Legacy completion prompts have no reliable user/system boundary, so
 		// neither side is persisted as conversation content.
+	}
+}
+
+// Large-request summaries retain client-visible failure details as response
+// text, alongside any partial reply. Small requests keep their capture policy.
+func (c *responseCollector) captureVisibleError(raw []byte) {
+	if !c.captureErrorText {
+		return
+	}
+	var envelope struct {
+		Type    string `json:"type"`
+		Message string `json:"message"`
+		Error   struct {
+			Message string `json:"message"`
+		} `json:"error"`
+		Response struct {
+			Error struct {
+				Message string `json:"message"`
+			} `json:"error"`
+		} `json:"response"`
+	}
+	if common.Unmarshal(raw, &envelope) != nil {
+		return
+	}
+	message := envelope.Error.Message
+	if message == "" {
+		message = envelope.Response.Error.Message
+	}
+	if message == "" && (envelope.Type == "error" || envelope.Type == "response.error") {
+		message = envelope.Message
+	}
+	if message != "" {
+		c.errorText = truncateUTF8(message, c.maxContent)
+		c.errorTextTruncated = len(c.errorText) < len(message)
 	}
 }
 

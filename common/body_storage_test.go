@@ -8,10 +8,29 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestBodyStoragePreservesUnknownLengthLimitFailureAcrossMiddleware(t *testing.T) {
+	previousLimit := constant.MaxRequestBodyMB
+	constant.MaxRequestBodyMB = 1
+	t.Cleanup(func() { constant.MaxRequestBodyMB = previousLimit })
+	body := strings.Repeat(" ", (1<<20)+1) + `{"input":"must not relay the remaining fragment"}`
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(body))
+	c.Request.ContentLength = -1
+	_, err := GetBodyStorage(c)
+	require.ErrorIs(t, err, ErrRequestBodyTooLarge)
+	storage, nextErr := GetBodyStorage(c)
+	if storage != nil {
+		t.Cleanup(func() { require.NoError(t, storage.Close()) })
+	}
+	require.ErrorIs(t, nextErr, ErrRequestBodyTooLarge, "the guard must see the same failure already observed by auditing")
+	assert.Nil(t, storage)
+}
 
 func withDiskSpillConfig(t *testing.T) {
 	t.Helper()

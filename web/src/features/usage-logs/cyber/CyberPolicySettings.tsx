@@ -134,6 +134,11 @@ function PolicyForm(props: {
   const { t } = useTranslation()
   const client = useQueryClient()
   const [pending, setPending] = useState<z.infer<typeof schema> | null>(null)
+  const [durationPreset, setDurationPreset] = useState(() => {
+    if (props.policy.ttl_seconds === 0) return '0'
+    if (props.policy.ttl_seconds === 600) return '600'
+    return 'custom'
+  })
   const form = useForm({
     resolver: zodResolver(schema),
     defaultValues: {
@@ -149,6 +154,7 @@ function PolicyForm(props: {
     },
   })
   const scope = form.watch('scope')
+  const mode = form.watch('mode')
   const blockedAction = form.watch('blocked_action')
   const secretConfigured = !!props.policy.notify_webhook_secret_configured
   const channelsQuery = useQuery({
@@ -374,17 +380,56 @@ function PolicyForm(props: {
               </p>
             )}
           </Field>
-          <label className='grid gap-1.5 text-sm'>
-            {t('Ban duration (seconds)')}
-            <Input
-              type='number'
-              min={0}
-              max={3600}
-              required
+          <Field
+            className='gap-1.5 text-sm'
+            data-invalid={!!errors.ttl_seconds}
+            data-disabled={!props.canWrite || mutation.isPending}
+          >
+            <FieldLabel htmlFor='cyber-ban-duration'>
+              {t('Ban duration')}
+            </FieldLabel>
+            <NativeSelect
+              id='cyber-ban-duration'
+              className='w-full'
+              value={durationPreset}
               aria-invalid={!!errors.ttl_seconds}
-              {...form.register('ttl_seconds', { valueAsNumber: true })}
-            />
-            <span
+              aria-describedby='cyber-ban-duration-description'
+              onChange={(event) => {
+                const preset = event.target.value
+                setDurationPreset(preset)
+                if (preset !== 'custom') {
+                  form.setValue('ttl_seconds', Number(preset), {
+                    shouldDirty: true,
+                    shouldValidate: true,
+                  })
+                }
+              }}
+            >
+              <NativeSelectOption value='0' disabled={mode === 'shadow'}>
+                {t('Permanent')}
+              </NativeSelectOption>
+              <NativeSelectOption value='600'>
+                {t('10 minutes')}
+              </NativeSelectOption>
+              <NativeSelectOption value='custom'>
+                {t('Custom (seconds)')}
+              </NativeSelectOption>
+            </NativeSelect>
+            {durationPreset === 'custom' && (
+              <label className='grid gap-1.5'>
+                {t('Ban duration (seconds)')}
+                <Input
+                  type='number'
+                  min={0}
+                  max={3600}
+                  required
+                  aria-invalid={!!errors.ttl_seconds}
+                  {...form.register('ttl_seconds', { valueAsNumber: true })}
+                />
+              </label>
+            )}
+            <FieldDescription
+              id='cyber-ban-duration-description'
               className={
                 errors.ttl_seconds
                   ? 'text-destructive'
@@ -392,8 +437,8 @@ function PolicyForm(props: {
               }
             >
               {t('30–3600 seconds, or 0 for permanent enforcement')}
-            </span>
-          </label>
+            </FieldDescription>
+          </Field>
           <label className='flex items-center gap-3 self-start text-sm sm:pt-6'>
             <Controller
               control={form.control}
@@ -426,6 +471,9 @@ function PolicyForm(props: {
             <p className='text-muted-foreground text-xs'>
               {t(
                 'Stores full payloads for Cyber rejections and fallback requests when conversation auditing is enabled.'
+              )}{' '}
+              {t(
+                'Requests larger than 8 MiB retain conversation text and visible responses, excluding attachments. Content limits still apply.'
               )}
             </p>
           </div>

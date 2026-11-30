@@ -2,6 +2,7 @@ package common
 
 import (
 	"encoding/json"
+	"io"
 	"strings"
 	"testing"
 
@@ -11,6 +12,58 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 )
+
+func TestJSONStreamSkipsLargeValuesAndValidatesTheWholeDocument(t *testing.T) {
+	for _, raw := range []string{
+		`{"ignored":[true,false,null,0,-0,1.25,-1.23e+45,{"nested":"escaped\ntext"}],"key":"\u0061会"}`,
+		`{"ignored":"` + strings.Repeat("x", 9<<20) + `","key":"\u0061会"}`,
+	} {
+		stream := NewJSONStream(io.LimitReader(strings.NewReader(raw), int64(len(raw))))
+		var value string
+		err := stream.Object(func(key string) error {
+			if key == "key" {
+				var cut bool
+				var err error
+				value, cut, err = stream.String(4)
+				assert.False(t, cut)
+				return err
+			}
+			return stream.Skip()
+		})
+		require.NoError(t, err)
+		require.NoError(t, stream.End())
+		assert.Equal(t, "a会", value)
+	}
+	for _, raw := range []string{
+		`{"x":01}`, `{"x":-}`, `{"x":1.}`, `{"x":1e+}`, `{"x":truefalse}`,
+		`{"x":"\q"}`, `{"x":"\u00z1"}`, `{"x":[1,]}`, `{"x":{},}`,
+		`{"x":"unterminated}`, `{"x":1} true`, `{"x":1`,
+	} {
+		t.Run(raw, func(t *testing.T) {
+			stream := NewJSONStream(strings.NewReader(raw))
+			err := stream.Skip()
+			if err == nil {
+				err = stream.End()
+			}
+			require.Error(t, err)
+		})
+	}
+	for _, tc := range []struct {
+		raw, want string
+		limit     int
+	}{
+		{raw: `"a会b"`, limit: 3, want: "a"},
+		{raw: `"\u0061\u4f1a\u0062"`, limit: 4, want: "a会"},
+		{raw: `"\ud83d\ude00b"`, limit: 4, want: "😀"},
+	} {
+		stream := NewJSONStream(strings.NewReader(tc.raw))
+		value, cut, err := stream.String(tc.limit)
+		require.NoError(t, err)
+		assert.True(t, cut)
+		assert.Equal(t, tc.want, value)
+		require.NoError(t, stream.End())
+	}
+}
 
 func TestJsonRawMessageToString(t *testing.T) {
 	tests := []struct {

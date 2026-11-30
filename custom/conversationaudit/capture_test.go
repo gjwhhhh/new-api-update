@@ -1,6 +1,7 @@
 package conversationaudit
 
 import (
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -19,6 +20,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 	"gorm.io/gorm"
 )
 
@@ -780,6 +782,256 @@ func TestCaptureCyberFullPayload(t *testing.T) {
 				assert.Empty(t, audit.CaptureError)
 				assert.Equal(t, responseBody, mustDecryptAuditContent(t, &audit, "response"))
 			}
+		})
+	}
+}
+
+func TestLargeRequestAuditRetainsContextAndVisibleResponse(t *testing.T) {
+	previousCache := common.GetDiskCacheConfig()
+	common.SetDiskCacheConfig(common.DiskCacheConfig{ThresholdMB: 1, MaxSizeMB: 64, Path: t.TempDir()})
+	t.Cleanup(func() { common.SetDiskCacheConfig(previousCache) })
+	history := strings.Repeat("private-history-", (9<<20)/16+1)
+	for _, tc := range []struct {
+		name, path, fields, response, reply string
+		cyber, streaming, noUser            bool
+	}{
+		{
+			name: "responses", path: "/v1/responses", cyber: true, streaming: true,
+			fields:   `"input":[{"role":"assistant","content":[{"type":"output_text","text":"%s"}]},{"role":"user","content":[{"type":"input_text","text":"current question"}]},{"type":"function_call_output","output":"private-tool-result"}]`,
+			response: "data: {\"type\":\"response.output_text.delta\",\"delta\":\"visible answer\"}\n\ndata: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"cyber_policy\",\"message\":\"policy rejection details\"}}}\n\n",
+			reply:    "visible answer\n\npolicy rejection details",
+		},
+		{
+			name: "error-only", path: "/v1/responses", cyber: true,
+			fields:   `"input":[{"role":"assistant","content":[{"type":"output_text","text":"%s"}]},{"role":"user","content":"current question"}]`,
+			response: `{"error":{"code":"cyber_policy","message":"policy rejection details"}}`,
+			reply:    "policy rejection details",
+		},
+		{
+			name: "continuation-only", path: "/v1/responses", cyber: true, streaming: true, noUser: true,
+			fields:   `"previous_response_id":"resp_parent","input":[{"type":"function_call_output","output":"%s"}]`,
+			response: "data: {\"type\":\"response.output_text.delta\",\"delta\":\"visible answer\"}\n\ndata: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"cyber_policy\"}}}\n\n",
+		},
+		{
+			name: "chat", path: "/v1/chat/completions",
+			fields:   `"messages":[{"role":"assistant","content":"%s"},{"role":"user","content":[{"type":"text","text":"current question"},{"type":"image_url","image_url":{"url":"private-attachment"}}]}]`,
+			response: `{"choices":[{"index":0,"message":{"content":"visible answer"}}]}`,
+		},
+		{
+			name: "claude", path: "/v1/messages",
+			fields:   `"messages":[{"role":"assistant","content":"%s"},{"role":"user","content":"current question"},{"role":"user","content":[{"type":"tool_result","content":"private-tool-result"}]}]`,
+			response: `{"content":[{"type":"text","text":"visible answer"}]}`,
+		},
+		{
+			name: "gemini", path: "/v1beta/models/example:generateContent",
+			fields:   `"contents":[{"role":"model","parts":[{"text":"%s"}]},{"role":"user","parts":[{"text":"current question"},{"inlineData":{"data":"private-attachment","mimeType":"image/png"}}]}]`,
+			response: `{"candidates":[{"content":{"parts":[{"text":"visible answer"}]}}]}`,
+		},
+	} {
+		for _, unknown := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/unknown_length=%t", tc.name, unknown), func(t *testing.T) {
+				db := setupResponseTurnTest(t)
+				setCyberCapturePolicy(t, nil)
+				// The large-body limit also takes precedence over global full capture.
+				runtimeState.Lock()
+				runtimeState.config.CaptureFullPayload = true
+				runtimeState.Unlock()
+				body := `{"model":"example",` + fmt.Sprintf(tc.fields, history) + `}`
+				engine := gin.New()
+				engine.POST(tc.path, func(c *gin.Context) {
+					c.Set(common.RequestIdKey, "large-request")
+					c.Set("id", 1)
+					c.Set("token_id", 82)
+					c.Set("original_model", "example")
+					defer common.CleanupBodyStorage(c)
+					c.Next()
+				}, CaptureMiddleware(), func(c *gin.Context) {
+					storage, exists := common.PeekBodyStorage(c)
+					require.True(t, exists)
+					assert.True(t, storage.IsDisk())
+					raw, err := io.ReadAll(c.Request.Body)
+					require.NoError(t, err)
+					assert.Equal(t, body, string(raw), "auditing must leave the relay body intact")
+					status, contentType := http.StatusOK, "application/json"
+					if tc.cyber {
+						service.SetRelayFinalError(c, service.CyberPolicyError(http.StatusForbidden))
+					}
+					if tc.streaming {
+						contentType = "text/event-stream"
+					}
+					c.Data(status, contentType, []byte(tc.response))
+				})
+				request := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(body))
+				request.Header.Set("Content-Type", "application/json")
+				if unknown {
+					request.ContentLength = -1
+				}
+				out := httptest.NewRecorder()
+				engine.ServeHTTP(out, request)
+				assert.Equal(t, tc.response, out.Body.String())
+				var audit ConversationAudit
+				require.NoError(t, db.Where("request_id = ?", "large-request").Take(&audit).Error)
+				assert.False(t, audit.FullPayload)
+				assert.True(t, audit.RequestTruncated, "oversized historical text must be marked truncated")
+				assert.False(t, audit.ResponseTruncated)
+				assert.Empty(t, audit.CaptureError)
+				input := decodedPayloadField(t, mustDecryptAuditContent(t, &audit, "request"), "user_input")
+				if tc.noUser {
+					assert.Contains(t, input, "resp_parent")
+					assert.Contains(t, input, "function_call_output")
+				} else {
+					assert.True(t, strings.HasPrefix(input, "current question"))
+				}
+				assert.Contains(t, input, "private-history-")
+				assert.NotContains(t, input, "private-attachment")
+				if tc.cyber {
+					assert.Equal(t, "cyber_policy", audit.ErrorCode)
+					assert.Equal(t, "failed", audit.Status)
+				} else {
+					assert.Equal(t, "truncated", audit.Status)
+				}
+				assert.Equal(t, "example", audit.ModelName)
+				assert.Equal(t, 82, audit.TokenID)
+				reply := tc.reply
+				if reply == "" {
+					reply = "visible answer"
+				}
+				assert.Equal(t, reply, decodedPayloadField(t, mustDecryptAuditContent(t, &audit, "response"), "assistant_text"))
+				assert.LessOrEqual(t, audit.RequestLength, defaultMaxContentBytes)
+			})
+		}
+	}
+}
+
+func TestLargeUserInputAuditTruncatesTextWithoutSplittingUTF8(t *testing.T) {
+	text := strings.Repeat("会", 3<<20)
+	storage, err := common.CreateBodyStorage([]byte(`{"input":"` + text + `"}`))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, storage.Close()) })
+	captured := captureLargeRequest(storage, protocolOpenAIResponses, 512)
+	require.Empty(t, captured.captureError)
+	assert.True(t, captured.truncated)
+	assert.LessOrEqual(t, len(captured.body), 512)
+	userInput := decodedPayloadField(t, captured.body, "user_input")
+	assert.True(t, utf8.ValidString(userInput))
+	assert.True(t, strings.HasPrefix(text, userInput))
+	assert.NotEmpty(t, userInput)
+}
+
+func TestLargeRequestContextKeepsDialogueAndToolLinksWithoutAttachments(t *testing.T) {
+	attachment := strings.Repeat("attachment-private-", (9<<20)/19+1)
+	for _, tc := range []struct {
+		name     string
+		protocol conversationProtocol
+		body     string
+		want     []string
+	}{
+		{
+			name: "responses", protocol: protocolOpenAIResponses,
+			body: `{"instructions":"system instruction","previous_response_id":"resp_parent","input":[{"role":"user","content":"earlier question"},{"role":"assistant","content":[{"type":"output_text","text":"earlier answer"}]},{"type":"function_call","call_id":"call_context","name":"lookup","arguments":"{\"page\":2}"},{"type":"function_call_output","call_id":"call_context","output":"tool result"},{"role":"user","content":[{"type":"input_image","image_url":"%s"},{"type":"input_file","file_data":"private-file-content","filename":"private-file-name"},{"type":"input_text","text":"current question"}]}],"tools":[{"description":"private-tool-definition"}]}`,
+			want: []string{"resp_parent", "call_context", "function_call_output", "tool result"},
+		},
+		{
+			name: "chat", protocol: protocolOpenAIChat,
+			body: `{"messages":[{"role":"system","content":"system instruction"},{"role":"user","content":"earlier question"},{"role":"assistant","content":"earlier answer","tool_calls":[{"id":"call_context","type":"function","function":{"name":"lookup","arguments":"{\"page\":2}"}}]},{"role":"tool","tool_call_id":"call_context","content":"tool result"},{"role":"user","content":[{"type":"image_url","image_url":{"url":"%s"}},{"type":"input_audio","input_audio":{"data":"private-audio-content","format":"wav"}},{"type":"text","text":"current question"}]}]}`,
+			want: []string{"call_context", "tool_call_id", "tool result"},
+		},
+		{
+			name: "claude", protocol: protocolClaude,
+			body: `{"system":[{"type":"text","text":"system instruction"}],"messages":[{"role":"user","content":"earlier question"},{"role":"assistant","content":[{"type":"text","text":"earlier answer"},{"type":"tool_use","name":"lookup","id":"call_context","input":{"page":2,"ok":false}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_context","content":[{"type":"text","text":"tool result"}]}]},{"role":"user","content":[{"source":{"type":"base64","data":"%s"},"type":"image"},{"type":"text","text":"current question"}]}]}`,
+			want: []string{"call_context", "tool_use_id", `"page":2`, `"ok":false`, "tool result"},
+		},
+		{
+			name: "gemini", protocol: protocolGemini,
+			body: `{"systemInstruction":{"parts":[{"text":"system instruction"}]},"contents":[{"role":"user","parts":[{"text":"earlier question"}]},{"role":"model","parts":[{"text":"earlier answer"},{"functionCall":{"name":"lookup","args":{"page":2,"ok":false,"count":0,"scale":-1.5e-2,"missing":null,"filters":{},"values":[]}}}]},{"role":"user","parts":[{"functionResponse":{"name":"lookup","response":{"text":"tool result"}}}]},{"role":"user","parts":[{"inlineData":{"mimeType":"image/png","data":"%s"}},{"fileData":{"fileUri":"private-file-uri","mimeType":"application/pdf"}},{"text":"current question"}]}]}`,
+			want: []string{"functionCall", "functionResponse", `"page":2`, `"ok":false`, `"count":0`, `"scale":-1.5e-2`, `"missing":null`, `"filters":{}`, `"values":[]`, "tool result"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := fmt.Sprintf(tc.body, attachment)
+			storage, err := common.CreateBodyStorage([]byte(body))
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, storage.Close()) })
+			captured := captureLargeRequest(storage, tc.protocol, defaultMaxContentBytes)
+			require.Empty(t, captured.captureError)
+			assert.False(t, captured.truncated, "omitting attachments is intentional, not lost text")
+			input := decodedPayloadField(t, captured.body, "user_input")
+			current, context, found := strings.Cut(input, "\n\n")
+			require.True(t, found)
+			assert.Equal(t, "current question", current)
+			var envelope map[string]any
+			require.NoError(t, common.Unmarshal([]byte(context), &envelope))
+			assert.Contains(t, context, "earlier question")
+			assert.Contains(t, context, "earlier answer")
+			assert.Contains(t, context, "system instruction")
+			assert.Less(t, strings.Index(context, "earlier question"), strings.Index(context, "earlier answer"))
+			for _, want := range tc.want {
+				assert.Contains(t, context, want)
+			}
+			for _, omitted := range []string{"attachment-private", "private-file", "private-audio", "private-tool-definition", "image_url", "input_image", "inlineData", "fileData"} {
+				assert.NotContains(t, input, omitted)
+			}
+		})
+	}
+}
+
+func TestLargeRequestContextKeepsRecentMessagesWhenHistoryExceedsBudget(t *testing.T) {
+	items := []string{`{"role":"system","content":"message instruction"}`}
+	for i := range 40 {
+		items = append(items, fmt.Sprintf(`{"role":"assistant","content":"history-%02d %s"}`, i, strings.Repeat("context ", 20)))
+	}
+	items = append(items, `{"role":"assistant","content":"recent answer"}`, `{"role":"user","content":"current question"}`)
+	body := `{"instructions":"system instruction","input":[` + strings.Join(items, ",") + `]}`
+	storage, err := common.CreateBodyStorage([]byte(body))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, storage.Close()) })
+	captured := captureLargeRequest(storage, protocolOpenAIResponses, 2048)
+	require.Empty(t, captured.captureError)
+	assert.True(t, captured.truncated)
+	assert.LessOrEqual(t, len(captured.body), 2048)
+	input := decodedPayloadField(t, captured.body, "user_input")
+	assert.True(t, strings.HasPrefix(input, "current question"))
+	assert.Contains(t, input, "system instruction")
+	assert.Contains(t, input, "message instruction")
+	assert.Contains(t, input, "recent answer")
+	assert.NotContains(t, input, "history-00")
+	assert.Less(t, strings.Index(input, "history-39"), strings.Index(input, "recent answer"))
+}
+
+func TestLargeRequestContextPreservesToolDataAlongsideAttachments(t *testing.T) {
+	toolData := `{"source":"ordinary source","file":"ordinary file","type":"image","text":"ordinary text","content":[{"type":"input_image","image_url":"ordinary business URL"}],"name":"` + strings.Repeat("n", 300) + `","count":0,"ok":false}`
+	for _, tc := range []struct {
+		name, body, path string
+		protocol         conversationProtocol
+	}{
+		{
+			name: "claude tool input", protocol: protocolClaude,
+			body: `{"messages":[{"role":"user","content":[{"type":"text","text":"question"},{"type":"image","source":{"type":"base64","data":"attachment-private"}}]},{"role":"assistant","content":[{"type":"tool_use","id":"call_1","name":"lookup","input":` + toolData + `}]}]}`,
+			path: "messages.1.content.0.input",
+		},
+		{
+			name: "gemini tool input", protocol: protocolGemini,
+			body: `{"contents":[{"role":"user","parts":[{"text":"question"},{"inlineData":{"data":"attachment-private"}}]},{"role":"model","parts":[{"functionCall":{"name":"lookup","args":` + toolData + `}}]}]}`,
+			path: "contents.1.parts.0.functionCall.args",
+		},
+		{
+			name: "gemini tool result", protocol: protocolGemini,
+			body: `{"contents":[{"role":"user","parts":[{"text":"question"},{"fileData":{"fileUri":"attachment-private"}}]},{"role":"user","parts":[{"functionResponse":{"name":"lookup","response":` + toolData + `,"parts":[{"text":"tool result context"},{"inlineData":{"data":"attachment-private"}}]}}]}]}`,
+			path: "contents.1.parts.0.functionResponse.response",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			storage, err := common.CreateBodyStorage([]byte(tc.body))
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, storage.Close()) })
+			captured := captureLargeRequest(storage, tc.protocol, defaultMaxContentBytes)
+			require.Empty(t, captured.captureError)
+			assert.False(t, captured.truncated)
+			input := decodedPayloadField(t, captured.body, "user_input")
+			_, context, found := strings.Cut(input, "\n\n")
+			require.True(t, found)
+			assert.NotContains(t, input, "attachment-private")
+			assert.JSONEq(t, toolData, gjson.Get(context, tc.path).Raw)
 		})
 	}
 }

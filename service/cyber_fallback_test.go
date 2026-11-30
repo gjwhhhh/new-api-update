@@ -38,6 +38,218 @@ func cyberFallbackTestContext(body string) *gin.Context {
 	return c
 }
 
+func TestCyberSessionFingerprintAcceptsOpaqueKeysAndExplainsSkippedRequests(t *testing.T) {
+	for _, tc := range []struct {
+		name, body, key, reason string
+	}{
+		{name: "existing UUID", body: `{"prompt_cache_key":"019b3128-52ac-7a29-885d-f123456789ab"}`, key: "019b3128-52ac-7a29-885d-f123456789ab"},
+		{name: "16 characters", body: `{"prompt_cache_key":"0123456789abcdef"}`, key: "0123456789abcdef"},
+		{name: "one character", body: `{"prompt_cache_key":"x"}`, key: "x"},
+		{name: "other length", body: `{"prompt_cache_key":"` + strings.Repeat("A", 44) + `"}`, key: strings.Repeat("A", 44)},
+		{name: "256 bytes", body: `{"prompt_cache_key":"` + strings.Repeat("a", 256) + `"}`, key: strings.Repeat("a", 256)},
+		{name: "multibyte value", body: `{"prompt_cache_key":"` + strings.Repeat("会", 85) + `"}`, key: strings.Repeat("会", 85)},
+		{name: "exact bytes", body: `{"prompt_cache_key":" A-b "}`, key: " A-b "},
+		{name: "escaped key", body: `{"prompt_cache_\u006bey":"a\u0062c"}`, key: "abc"},
+		{name: "existing case folding", body: `{"PROMPT_CACHE_KEY":"Case-Preserved"}`, key: "Case-Preserved"},
+		{name: "duplicate strings", body: `{"prompt_cache_key":"old","prompt_cache_key":"new"}`, reason: "duplicate_session"},
+		{name: "duplicate null", body: `{"prompt_cache_key":"old","prompt_cache_key":null}`, reason: "duplicate_session"},
+		{name: "duplicate case folding", body: `{"prompt_cache_key":"old","PROMPT_CACHE_KEY":"new"}`, reason: "duplicate_session"},
+		{name: "duplicate escaped field", body: `{"prompt_cache_key":"old","prompt_cache_\u006bey":"new"}`, reason: "duplicate_session"},
+		{name: "empty", body: `{"prompt_cache_key":""}`, reason: "invalid_session"},
+		{name: "whitespace", body: `{"prompt_cache_key":" \t"}`, reason: "invalid_session"},
+		{name: "control character", body: `{"prompt_cache_key":"a\u0085b"}`, reason: "invalid_session"},
+		{name: "too long", body: `{"prompt_cache_key":"` + strings.Repeat("a", 257) + `"}`, reason: "invalid_session"},
+		{name: "wrong type", body: `{"prompt_cache_key":123}`, reason: "invalid_session"},
+		{name: "metadata ignored", body: `{"client_metadata":{"session_id":"session","thread_id":"thread"}}`, reason: "missing_session"},
+		{name: "nested key ignored", body: `{"metadata":{"prompt_cache_key":"nested"}}`, reason: "missing_session"},
+		{name: "broken body", body: `{"prompt_cache_key":"valid","input":[}`, reason: "request_parse_failed"},
+		{name: "invalid skipped escape", body: `{"input":"\q","prompt_cache_key":"valid"}`, reason: "request_parse_failed"},
+		{name: "relay first-value compatibility", body: `{"prompt_cache_key":"valid"} {}`, key: "valid"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			storage, err := common.CreateBodyStorage([]byte(tc.body))
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, storage.Close()) })
+			digest, reason := cyberSessionFingerprint(storage)
+			assert.Equal(t, tc.reason, reason)
+			if tc.reason != "" {
+				assert.Empty(t, digest)
+			} else {
+				assert.Equal(t, fmt.Sprintf("%x", sha256.Sum256([]byte(tc.key))), digest)
+			}
+		})
+	}
+}
+
+func TestCyberSessionGuardBlocksRetriesForOpaqueAndLargeRequests(t *testing.T) {
+	client := useChannelAffinityRedisForTest(t)
+	previousCache := common.GetDiskCacheConfig()
+	common.SetDiskCacheConfig(common.DiskCacheConfig{ThresholdMB: 1, MaxSizeMB: 64, Path: t.TempDir()})
+	t.Cleanup(func() { common.SetDiskCacheConfig(previousCache) })
+	previousSnapshot, previousDefaults := cyberSessionSnapshot.Load(), cyberSessionDefaults.Load()
+	common.OptionMapRWMutex.Lock()
+	previousOptions := common.OptionMap
+	common.OptionMap = map[string]string{}
+	common.OptionMapRWMutex.Unlock()
+	t.Cleanup(func() {
+		cyberSessionSnapshot.Store(previousSnapshot)
+		cyberSessionDefaults.Store(previousDefaults)
+		common.OptionMapRWMutex.Lock()
+		common.OptionMap = previousOptions
+		common.OptionMapRWMutex.Unlock()
+	})
+	for _, tc := range []struct {
+		name, path, key string
+		large, unknown  bool
+		ttl, limitMB    int
+	}{
+		{name: "short permanent", path: "/v1/responses", key: "0123456789abcdef"},
+		{name: "large ten minutes", path: "/v1/chat/completions", key: "a-different-length-cache-key", large: true, ttl: 600},
+		{name: "unknown length compact", path: "/v1/responses/compact", key: "019b3128-52ac-7a29-885d-f123456789ab", large: true, unknown: true},
+		{name: "global request limit", path: "/v1/responses", key: "over-limit", large: true, limitMB: 1},
+		{name: "global limit unknown length", path: "/v1/responses", key: "over-limit", large: true, unknown: true, limitMB: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			previousLimit := constant.MaxRequestBodyMB
+			if tc.limitMB > 0 {
+				constant.MaxRequestBodyMB = tc.limitMB
+			}
+			t.Cleanup(func() { constant.MaxRequestBodyMB = previousLimit })
+			cyberSessionSnapshot.Store(nil)
+			cyberSessionDefaults.Store(&CyberPolicy{Mode: "enforce", Scope: "all", TTLSeconds: tc.ttl, BlockedAction: "block"})
+			input := "hello"
+			if tc.large {
+				input = strings.Repeat("x", 9<<20)
+			}
+			body := `{"input":"` + input + `","prompt_cache_key":"` + tc.key + `"}`
+			engine := gin.New()
+			calls := 0
+			engine.POST(tc.path, func(c *gin.Context) {
+				c.Set("id", 1)
+				c.Set("token_id", 82)
+				defer common.CleanupBodyStorage(c)
+				c.Next()
+			}, CyberSessionGuard, func(c *gin.Context) {
+				calls++
+				raw, err := io.ReadAll(c.Request.Body)
+				require.NoError(t, err)
+				assert.Equal(t, body, string(raw))
+				SetRelayFinalError(c, CyberPolicyError(http.StatusForbidden))
+				c.JSON(http.StatusForbidden, gin.H{"error": gin.H{"code": "cyber_policy"}})
+			})
+			request := func() *httptest.ResponseRecorder {
+				r := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(body))
+				r.Header.Set("Content-Type", "application/json")
+				if tc.unknown {
+					r.ContentLength = -1
+				}
+				out := httptest.NewRecorder()
+				engine.ServeHTTP(out, r)
+				return out
+			}
+			first := request()
+			if tc.limitMB > 0 {
+				assert.Equal(t, http.StatusRequestEntityTooLarge, first.Code)
+				assert.Zero(t, calls)
+				return
+			}
+			assert.Contains(t, first.Body.String(), "cyber_policy")
+			if tc.ttl == 0 {
+				// Choosing ten minutes only affects newly armed bans.
+				cyberSessionDefaults.Store(&CyberPolicy{Mode: "enforce", Scope: "all", TTLSeconds: 600, BlockedAction: "block"})
+			}
+			blocked := request()
+			assert.Equal(t, http.StatusForbidden, blocked.Code)
+			assert.Contains(t, blocked.Body.String(), "blocked after an upstream content policy rejection")
+			assert.Equal(t, 1, calls, "the retry must not reach the upstream")
+			session := cyberRequestSession{policy: CyberPolicy{Mode: "enforce"}, tokenID: 82, digest: fmt.Sprintf("%x", sha256.Sum256([]byte(tc.key)))}
+			remaining := client.PTTL(t.Context(), session.redisKey(0)).Val()
+			if tc.ttl == 0 {
+				assert.Equal(t, cyberSessionNoExpiry, remaining)
+			} else {
+				assert.Positive(t, remaining)
+				assert.LessOrEqual(t, remaining, 600*time.Second)
+			}
+		})
+	}
+	t.Run("duplicate keys never reach upstream", func(t *testing.T) {
+		cyberSessionSnapshot.Store(nil)
+		cyberSessionDefaults.Store(&CyberPolicy{Mode: "enforce", Scope: "all", BlockedAction: "block"})
+		const key = "019b3128-52ac-7a29-885d-f123456789ab"
+		session := cyberRequestSession{policy: CyberPolicy{Mode: "enforce"}, tokenID: 82, digest: fmt.Sprintf("%x", sha256.Sum256([]byte(key)))}
+		require.NoError(t, client.Set(t.Context(), session.redisKey(0), "1", 0).Err())
+		for _, path := range []string{"/v1/responses", "/v1/responses/compact", "/v1/chat/completions"} {
+			t.Run(path, func(t *testing.T) {
+				calls := 0
+				engine := gin.New()
+				engine.POST(path, func(c *gin.Context) {
+					c.Set("id", 1)
+					c.Set("token_id", 82)
+					defer common.CleanupBodyStorage(c)
+					c.Next()
+				}, CyberSessionGuard, func(c *gin.Context) { calls++; c.Status(http.StatusOK) })
+				for _, duplicate := range []string{"", `,"prompt_cache_key":null`, `,"prompt_cache_key":"another-key"`, `,"PROMPT_CACHE_KEY":null`, `,"prompt_cache_\u006bey":null`} {
+					body := `{"prompt_cache_key":"` + key + `"` + duplicate + `}`
+					r := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+					r.Header.Set("Content-Type", "application/json")
+					out := httptest.NewRecorder()
+					engine.ServeHTTP(out, r)
+					if duplicate == "" {
+						assert.Equal(t, http.StatusForbidden, out.Code)
+					} else {
+						assert.Equal(t, http.StatusBadRequest, out.Code)
+						assert.Contains(t, out.Body.String(), "prompt_cache_key must appear only once")
+					}
+				}
+				assert.Zero(t, calls)
+			})
+		}
+	})
+	t.Run("bound WebSocket identity", func(t *testing.T) {
+		policy := CyberPolicy{Mode: "enforce", Scope: "all", BlockedAction: "reroute", FallbackChannelID: 12}
+		cyberSessionSnapshot.Store(nil)
+		cyberSessionDefaults.Store(&policy)
+		key := "bound-opaque-key"
+		session := cyberRequestSession{policy: policy, tokenID: 82, digest: fmt.Sprintf("%x", sha256.Sum256([]byte(key)))}
+		meta := CyberBanMetadata{ID: uuid.NewString()}
+		raw, err := common.Marshal(meta)
+		require.NoError(t, err)
+		ban := cyberFallbackBan{key: session.redisKey(0), raw: string(raw), meta: meta}
+		require.NoError(t, client.Set(t.Context(), ban.key, raw, 0).Err())
+		binding := &CyberFallbackBinding{session: session, ban: ban, channelID: 12}
+		for _, tc := range []struct {
+			name, body string
+			status     int
+		}{
+			{name: "missing inherits binding", body: `{"input":"next"}`},
+			{name: "same key", body: `{"prompt_cache_key":"bound-opaque-key"}`},
+			{name: "changed key", body: `{"prompt_cache_key":"different-key"}`, status: http.StatusConflict},
+			{name: "invalid key", body: `{"prompt_cache_key":null}`, status: http.StatusConflict},
+			{name: "malformed request", body: `{"input":[}`, status: http.StatusConflict},
+			{name: "duplicate key", body: `{"prompt_cache_key":"bound-opaque-key","prompt_cache_key":null}`, status: http.StatusBadRequest},
+			{name: "large bound request", body: `{"input":"` + strings.Repeat("x", 9<<20) + `","prompt_cache_key":"bound-opaque-key"}`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				c := cyberFallbackTestContext(tc.body)
+				c.Set("id", 1)
+				c.Set("token_id", 82)
+				c.Request = WithCyberFallbackBinding(c.Request, binding)
+				defer common.CleanupBodyStorage(c)
+				CyberSessionGuard(c)
+				if tc.status > 0 {
+					assert.True(t, c.IsAborted())
+					require.NotNil(t, GetRelayFinalError(c))
+					assert.Equal(t, tc.status, GetRelayFinalError(c).StatusCode)
+				} else {
+					assert.False(t, c.IsAborted())
+					assert.True(t, IsCyberFallback(c))
+					assert.Equal(t, session.digest, cyberFallback(c).Fingerprint)
+				}
+			})
+		}
+	})
+}
+
 func TestCyberFallbackPolicy(t *testing.T) {
 	p := CyberPolicy{Mode: "enforce", Scope: "all", TTLSeconds: 600}
 	p.Normalize()
